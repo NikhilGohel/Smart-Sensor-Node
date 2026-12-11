@@ -1,0 +1,26 @@
+# ---------------------------------------------------------------------------
+# Flash size
+# The ESP32C6XBEE carries a 4 MB part (ESP32-C6-WROOM-1U-N4). ESP-IDF defaults
+# to 2 MB, and the partition table below occupies 2.81 MB, so without this the
+# partition-table generator fails before anything is built.
+# ---------------------------------------------------------------------------
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+
+# ---------------------------------------------------------------------------
+# Partition table
+# Use the project's own table instead of the ESP-IDF default. Without this the
+# build silently uses the 1 MB "factory" partition from partitions_singleapp.csv
+# and the mesh + TLS image (1.03 MB) does not fit.
+# ---------------------------------------------------------------------------
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---------------------------------------------------------------------------
+# Runtime settings that must be present on a fresh configuration
+# ---------------------------------------------------------------------------
+# Quiet the log a little so the image stays small; raise to Info while debugging.
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+
+# One record is in flight at a time, so a 16-entry pending table is ample.
+CONFIG_STORE_ACK_TIMEOUT_MS=60000

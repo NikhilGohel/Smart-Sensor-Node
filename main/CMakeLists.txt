@@ -1,0 +1,20 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "modbus_rtu.c"
+        "store.c"
+        "mesh_transport.c"
+        "uplink_mqtt.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        esp_driver_uart
+        esp_driver_gpio
+        esp_wifi
+        esp_netif
+        esp_event
+        nvs_flash
+        spiffs
+        esp_timer
+        mbedtls
+)

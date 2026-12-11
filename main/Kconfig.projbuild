@@ -1,0 +1,158 @@
+menu "DrugNode Sensor Configuration"
+
+    menu "Node Identity & Role"
+        config DRUGNODE_SITE_ID
+            string "Site identifier"
+            default "site-a"
+
+        config DRUGNODE_NODE_ADDR
+            int "Logical node address (1-254)"
+            range 1 254
+            default 1
+
+        config MESH_IS_ROOT
+            bool "This node is the ESP-WIFI-MESH root"
+            default n
+            help
+                Enable on the single gateway node with IP/MQTT connectivity.
+    endmenu
+
+    menu "Modbus RTU Interface"
+        config MODBUS_SLAVE_ADDR
+            int "Modbus slave address (1-247)"
+            range 1 247
+            default 1
+
+        config MODBUS_BAUD_RATE
+            int "Modbus UART1 baud rate"
+            default 9600
+
+        config MODBUS_FUNC_CODE
+            int "Modbus function code (3=Holding, 4=Input)"
+            range 3 4
+            default 3
+
+        config MODBUS_BASE_REG
+            int "Base register address"
+            range 0 65535
+            default 0
+
+        config MODBUS_REG_COUNT
+            int "Number of registers to read"
+            range 1 32
+            default 3
+
+        config MODBUS_OFFSET_TEMP
+            int "Register offset for temperature"
+            range 0 31
+            default 0
+
+        config MODBUS_OFFSET_RH
+            int "Register offset for relative humidity"
+            range 0 31
+            default 1
+
+        config MODBUS_OFFSET_DP
+            int "Register offset for differential pressure"
+            range 0 31
+            default 2
+
+        config MODBUS_DIV_TEMP
+            int "Temperature divisor (raw / div -> deg C; 10 => 0.1 C)"
+            range 1 10000
+            default 10
+
+        config MODBUS_DIV_RH
+            int "Relative humidity divisor (raw / div -> %RH; 10 => 0.1 %RH)"
+            range 1 10000
+            default 10
+
+        config MODBUS_DIV_DP
+            int "Differential pressure divisor (raw / div -> Pa)"
+            range 1 10000
+            default 1
+
+        config MODBUS_POLL_INTERVAL_MS
+            int "Modbus polling interval (ms)"
+            range 1000 3600000
+            default 5000
+
+        config MODBUS_REPLY_TIMEOUT_MS
+            int "Modbus reply timeout (ms)"
+            range 100 5000
+            default 500
+
+        config MODBUS_SCAN_MODE
+            bool "Enable bench register scan mode (reads registers 0-63)"
+            default n
+    endmenu
+
+    menu "Flash Ring Buffer"
+        config STORE_ACK_TIMEOUT_MS
+            int "Retry a record if no acknowledgement arrives within (ms)"
+            range 5000 600000
+            default 60000
+            help
+                One record is in flight at a time. If the server's acknowledgement
+                does not return within this window the record is released and
+                retried, so a lost acknowledgement cannot stall the node forever.
+        config STORE_CAPACITY
+            int "Ring buffer slot capacity"
+            range 100 4096
+            default 1700
+    endmenu
+
+    menu "ESP-WIFI-MESH Network"
+        config MESH_CHANNEL
+            int "Wi-Fi channel (0 = auto)"
+            range 0 13
+            default 0
+
+        config MESH_ROUTER_SSID
+            string "Router Wi-Fi SSID (shared across mesh)"
+            default "PharmaStorageWiFi"
+
+        config MESH_ROUTER_PASSWD
+            string "Router Wi-Fi Password"
+            default "ChangeMeStrongPass"
+
+        config MESH_AP_PASSWD
+            string "Mesh SoftAP Password"
+            default "MeshInternalPass"
+
+        config MESH_NET_ID_HEX
+            string "6-byte Mesh Network ID (12 hex chars)"
+            default "777777777777"
+
+        config MESH_MAX_LAYER
+            int "Maximum mesh tree depth"
+            range 1 6
+            default 6
+    endmenu
+
+    menu "MQTT TLS Uplink (Root Only)"
+        config MQTT_BROKER_URI
+            string "MQTT TLS Broker URI"
+            default "mqtts://192.168.1.100:8883"
+
+        config MQTT_USERNAME
+            string "MQTT Username"
+            default "drugnode"
+
+        config MQTT_PASSWORD
+            string "MQTT Password"
+            default "ChangeMeMqttPass"
+
+        config MQTT_HEARTBEAT_INTERVAL_MS
+            int "Status heartbeat interval (ms)"
+            default 10000
+    endmenu
+
+    menu "Watchdog"
+        config DRUGNODE_WDT_TIMEOUT_S
+            int "Task watchdog timeout (seconds)"
+            range 10 120
+            default 30
+    endmenu
+
+endmenu

@@ -1,0 +1,35 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: drugnode-mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "8883:8883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/certs:/mosquitto/certs:ro
+      - ./mosquitto/passwd:/mosquitto/config/passwd:ro
+      - mosquitto_data:/mosquitto/data
+
+  ingest:
+    build: ./ingest
+    container_name: drugnode-ingest
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    ports:
+      - "8080:8080"
+    environment:
+      - MQTT_HOST=mosquitto
+      - MQTT_PORT=1883
+      - MQTT_USER=drugnode
+      - MQTT_PASS=ChangeMeMqttPass
+      - DB_PATH=/data/drugnode.db
+      - DEFAULT_PROFILE=CCT
+    volumes:
+      - ingest_data:/data
+
+volumes:
+  mosquitto_data:
+  ingest_data:
