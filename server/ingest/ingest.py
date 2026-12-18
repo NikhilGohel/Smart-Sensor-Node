@@ -17,6 +17,21 @@ from typing import Any, Dict, Optional, Tuple
 
 from mkt import compute_mkt
 
+def _node_uptime_ms(payload: Dict[str, Any]) -> Optional[int]:
+    """The node's uptime at the moment it published, if it supplied one.
+
+    Measured time = arrival - (uptime_now - record_uptime). Without this value
+    the server can only record the arrival time, which is wrong for any record
+    that waited in the node's queue.
+    """
+    now = payload.get("now")
+    try:
+        now = int(now)
+    except (TypeError, ValueError):
+        return None
+    return now if now >= 0 else None
+
+
 VALID_PROFILES: Dict[str, Dict[str, float]] = {
     "CRT": {"t_min": 20.0, "t_max": 25.0, "mkt_max": 25.0, "rh_max": 60.0},
     "CCT": {"t_min": 2.0, "t_max": 8.0, "mkt_max": 8.0, "rh_max": 75.0},
@@ -38,6 +53,11 @@ class IngestStore:
         with self._lock:
             cur = self.conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
+            # WAL defaults to synchronous=NORMAL, which survives a process crash
+            # but not a power loss. The acknowledgement is only published after
+            # this commit, so the commit must be on the medium before we promise
+            # the node anything.
+            cur.execute("PRAGMA synchronous=FULL;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS telemetry (
@@ -181,10 +201,25 @@ class IngestStore:
         limits = VALID_PROFILES[profile]
         severity = "none"
         reason = ""
-        if t_c is not None and (t_c < limits["t_min"] or t_c > limits["t_max"]):
+
+        # A missing temperature is a fault, not a normal reading. The report
+        # states the safety position explicitly: a monitoring system that
+        # silently stops reporting is more dangerous than one that reports a bad
+        # number, so an absent or invalid temperature is critical.
+        fl = payload.get("fl")
+        temp_valid = True if not isinstance(fl, int) else bool(fl & 0x01)
+        rh_valid = True if not isinstance(fl, int) else bool(fl & 0x02)
+
+        if t_c is None or not temp_valid:
+            severity = "critical"
+            reason = "temperature_unavailable"
+        elif t_c < limits["t_min"] or t_c > limits["t_max"]:
             severity = "warning"
             reason = f"temp_out_of_range:{t_c:.2f}C"
-        elif rh_pct is not None and rh_pct > limits["rh_max"]:
+        elif rh_pct is None or not rh_valid:
+            severity = "warning"
+            reason = "humidity_unavailable"
+        elif rh_pct > limits["rh_max"]:
             severity = "warning"
             reason = f"rh_above_max:{rh_pct:.1f}%"
 
@@ -230,50 +265,56 @@ class IngestStore:
 
         return "stored", seq, "ok"
 
-    def ingest_status(self, site: str, node: int, payload: Dict[str, Any]) -> None:
+    def ingest_status(self, site: str, node: int, payload: Any) -> None:
+        """Status updates are advisory: a malformed one is dead-lettered rather
+        than allowed to raise inside the message loop."""
+        if not isinstance(payload, dict):
+            self._dead_letter(int(time.time() * 1000), "status", str(payload),
+                              "payload is not an object")
+            return
+
+        def as_int(key: str, default: int = 0) -> int:
+            try:
+                return int(payload.get(key, default))
+            except (TypeError, ValueError):
+                raise ValueError(f"field {key} is not an integer")
+
+        try:
+            state = str(payload.get("state", "unknown"))
+            polls_ok = as_int("polls_ok")
+            polls_fail = as_int("polls_fail")
+            queued = as_int("queued")
+            dropped = as_int("dropped")
+        except ValueError as exc:
+            self._dead_letter(int(time.time() * 1000), "status", str(payload), str(exc))
+            return
+
         now_ms = int(time.time() * 1000)
-        state = str(payload.get("state", "unknown"))
         with self._lock:
             if state == "offline":
                 # LWT offline must not reset existing counters
                 cur = self.conn.execute(
-                    "SELECT polls_ok, polls_fail, queued, dropped FROM status WHERE site=? AND node=?",
+                    "SELECT polls_ok, polls_fail, queued, dropped FROM status "
+                    "WHERE site=? AND node=?",
                     (site, node),
                 ).fetchone()
                 if cur:
-                    self.conn.execute(
-                        "UPDATE status SET state=?, updated_ms=? WHERE site=? AND node=?",
-                        ("offline", now_ms, site, node),
-                    )
-                else:
-                    self.conn.execute(
-                        "INSERT INTO status (site, node, state, updated_ms) VALUES (?, ?, 'offline', ?)",
-                        (site, node, now_ms),
-                    )
-            else:
-                self.conn.execute(
-                    """
-                    INSERT INTO status (site, node, state, updated_ms, polls_ok, polls_fail, queued, dropped)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(site, node) DO UPDATE SET
-                        state=excluded.state,
-                        updated_ms=excluded.updated_ms,
-                        polls_ok=excluded.polls_ok,
-                        polls_fail=excluded.polls_fail,
-                        queued=excluded.queued,
-                        dropped=excluded.dropped
-                    """,
-                    (
-                        site,
-                        node,
-                        state,
-                        now_ms,
-                        int(payload.get("polls_ok", 0)),
-                        int(payload.get("polls_fail", 0)),
-                        int(payload.get("queued", 0)),
-                        int(payload.get("dropped", 0)),
-                    ),
-                )
+                    polls_ok = cur["polls_ok"]
+                    polls_fail = cur["polls_fail"]
+                    queued = cur["queued"]
+                    dropped = cur["dropped"]
+            self.conn.execute(
+                """
+                INSERT INTO status (site, node, state, polls_ok, polls_fail,
+                                    queued, dropped, updated_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(site, node) DO UPDATE SET
+                    state=excluded.state, polls_ok=excluded.polls_ok,
+                    polls_fail=excluded.polls_fail, queued=excluded.queued,
+                    dropped=excluded.dropped, updated_ms=excluded.updated_ms
+                """,
+                (site, node, state, polls_ok, polls_fail, queued, dropped, now_ms),
+            )
             self.conn.commit()
 
     def _dead_letter(self, received_ms: int, topic: str, payload: str, reason: str) -> None:
@@ -339,7 +380,14 @@ def start_http_api(store: IngestStore, port: int = 8080) -> ThreadingHTTPServer:
 
                 qs = parse_qs(urlparse(self.path).query)
                 site = qs.get("site", ["site-a"])[0]
-                node = int(qs.get("node", ["1"])[0])
+                try:
+                    node = int(qs.get("node", ["1"])[0])
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "bad_node"})
+                    return
+                if not 1 <= node <= 254:
+                    self._send_json(400, {"error": "node_out_of_range"})
+                    return
                 val = store.get_mkt(site, node)
                 self._send_json(200, {"site": site, "node": node, "mkt_c": val})
             else:
@@ -385,7 +433,11 @@ def main() -> None:
             return
 
         if suffix == "telemetry":
-            result, seq, _ = store.ingest_telemetry(site, node, payload)
+            # Supply the node's current uptime so the server can place the
+            # record at the time it was measured rather than the time it
+            # arrived. Without this the reconstruction below never runs.
+            result, seq, _ = store.ingest_telemetry(
+                site, node, payload, uptime_now_ms=_node_uptime_ms(payload))
             if seq is not None:
                 ack_topic = f"drugnode/{site}/{node}/ack"
                 c.publish(ack_topic, json.dumps({"seq": seq, "result": result}), qos=1)

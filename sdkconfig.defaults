@@ -1,26 +1,56 @@
-# ---------------------------------------------------------------------------
-# Flash size
-# The ESP32C6XBEE carries a 4 MB part (ESP32-C6-WROOM-1U-N4). ESP-IDF defaults
-# to 2 MB, and the partition table below occupies 2.81 MB, so without this the
-# partition-table generator fails before anything is built.
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Shared settings - identical on BOTH boards.
+# Copy this file's contents into each board's sdkconfig.defaults, then append
+# the root or child block below it.
+# ===========================================================================
+
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 
-# ---------------------------------------------------------------------------
-# Partition table
-# Use the project's own table instead of the ESP-IDF default. Without this the
-# build silently uses the 1 MB "factory" partition from partitions_singleapp.csv
-# and the mesh + TLS image (1.03 MB) does not fit.
-# ---------------------------------------------------------------------------
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# ---------------------------------------------------------------------------
-# Runtime settings that must be present on a fresh configuration
-# ---------------------------------------------------------------------------
-# Quiet the log a little so the image stays small; raise to Info while debugging.
-CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+# Raise to CONFIG_LOG_DEFAULT_LEVEL_INFO=y while bringing a board up.
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
-# One record is in flight at a time, so a 16-entry pending table is ample.
 CONFIG_STORE_ACK_TIMEOUT_MS=60000
+
+# --- Mesh identity: MUST be identical on both boards -----------------------
+# EDIT: your Wi-Fi router or phone hotspot (2.4 GHz only)
+CONFIG_MESH_ROUTER_SSID="LAPTOP-DKAQCCAS 1031"
+CONFIG_MESH_ROUTER_PASSWD="4a{38V27"
+
+# Internal mesh network id: exactly 12 hex characters, both boards the same.
+CONFIG_MESH_NET_ID_HEX="001122334455"
+
+# Internal mesh AP password, 8+ characters, both boards the same.
+CONFIG_MESH_AP_PASSWD="MeshInternalPass"
+CONFIG_MESH_CHANNEL=6
+CONFIG_MESH_MAX_LAYER=6
+
+# --- Instrument ------------------------------------------------------------
+CONFIG_DRUGNODE_SITE_ID="site-a"
+# ===========================================================================
+# ROOT BOARD  -  append this after common.sdkconfig
+# This board has NO controller wired to it. It owns the MQTT connection.
+# ===========================================================================
+
+CONFIG_MESH_IS_ROOT=y
+CONFIG_DRUGNODE_NODE_ADDR=1
+CONFIG_DRUGNODE_PROFILE="CCT"
+
+# --- Broker ---------------------------------------------------------------
+# EDIT: the IP of the PC running ingest.py, on the same network as the hotspot.
+CONFIG_MQTT_BROKER_URI="mqtt://10.121.225.141:1883"
+CONFIG_MQTT_USERNAME="drugnode"
+CONFIG_MQTT_PASSWORD="ChangeMeMqttPass"
+
+# Leave the CA empty ONLY if the broker uses a certificate from a public CA.
+# For a private CA, paste it in menuconfig:  MQTT TLS Uplink -> CA certificate PEM
+CONFIG_MQTT_CA_PEM=""
+
+CONFIG_MQTT_HEARTBEAT_INTERVAL_MS=10000
+CONFIG_DRUGNODE_WDT_TIMEOUT_S=30
+
+# The root does not poll an instrument; these values are unused but must be valid.
+CONFIG_MODBUS_SCAN_MODE=n

@@ -56,10 +56,26 @@ cd server/tests
 python3 test_server.py
 ```
 To deploy Mosquitto + Ingest Service with Docker Compose:
+
 ```bash
-cd server
+cd server/mosquitto
+bash setup.sh          # creates passwd and certs/ — required, cannot be committed
+cd ..
 docker compose up -d --build
 ```
+
+`setup.sh` generates the two things `mosquitto.conf` references but that cannot
+live in a repository: the password file and a private CA with a broker
+certificate. Without it the broker exits immediately and nothing connects.
+
+**The CA must also be trusted by the node.** `esp_crt_bundle_attach` validates
+against the public Mozilla root store, so it will reject a private CA. Paste the
+contents of `server/mosquitto/certs/ca.crt` into menuconfig under *MQTT TLS
+Uplink -> CA certificate PEM*. When that field is empty the firmware falls back
+to the public bundle, which only works with a certificate from a public CA.
+
+The default password `ChangeMeMqttPass` is in this repository and protects
+nothing. Change it in `docker-compose.yml` before deploying anywhere reachable.
 REST API endpoints exposed on port `8080`: `/api/latest`, `/api/mkt?site=site-a&node=1`, `/api/alarms`.
 
 ## 5. Verification Status
