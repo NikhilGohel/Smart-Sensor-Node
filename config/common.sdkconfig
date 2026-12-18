@@ -1,0 +1,32 @@
+# ===========================================================================
+# Shared settings - identical on BOTH boards.
+# Copy this file's contents into each board's sdkconfig.defaults, then append
+# the root or child block below it.
+# ===========================================================================
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Raise to CONFIG_LOG_DEFAULT_LEVEL_INFO=y while bringing a board up.
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+CONFIG_STORE_ACK_TIMEOUT_MS=60000
+
+# --- Mesh identity: MUST be identical on both boards -----------------------
+# EDIT: your Wi-Fi router or phone hotspot (2.4 GHz only)
+CONFIG_MESH_ROUTER_SSID="LAPTOP-DKAQCCAS 1031"
+CONFIG_MESH_ROUTER_PASSWD="4a{38V27"
+
+# Internal mesh network id: exactly 12 hex characters, both boards the same.
+CONFIG_MESH_NET_ID_HEX="001122334455"
+
+# Internal mesh AP password, 8+ characters, both boards the same.
+CONFIG_MESH_AP_PASSWD="MeshInternalPass"
+CONFIG_MESH_CHANNEL=6
+CONFIG_MESH_MAX_LAYER=6
+
+# --- Instrument ------------------------------------------------------------
+CONFIG_DRUGNODE_SITE_ID="site-a"

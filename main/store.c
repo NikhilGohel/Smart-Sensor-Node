@@ -115,7 +115,19 @@ esp_err_t store_init(void)
         persist_nvs_state();
         ESP_LOGI(TAG, "Created new ring buffer (%d slots)", CONFIG_STORE_CAPACITY);
     } else {
-        /* Recover queue state from NVS metadata */
+        /* Recover queue state from NVS metadata. The on-flash header is read as
+           an independent cross-check: it is written after the record and before
+           the NVS commit, so a disagreement means a write was interrupted. */
+        ring_header_t hdr;
+        bool hdr_ok = false;
+        if (fseek(s_ring_fp, 0, SEEK_SET) == 0 &&
+            fread(&hdr, sizeof(hdr), 1, s_ring_fp) == 1) {
+            hdr_ok = (hdr.magic == RING_MAGIC &&
+                      hdr.head  < CONFIG_STORE_CAPACITY &&
+                      hdr.tail  < CONFIG_STORE_CAPACITY &&
+                      hdr.count <= CONFIG_STORE_CAPACITY);
+        }
+
         nvs_get_u32(s_nvs, "head", &s_head);
         nvs_get_u32(s_nvs, "tail", &s_tail);
         nvs_get_u32(s_nvs, "count", &s_count);
@@ -131,6 +143,22 @@ esp_err_t store_init(void)
             write_ring_header();
             persist_nvs_state();
         }
+        if (!hdr_ok) {
+            ESP_LOGW(TAG, "Ring header missing or invalid; rebuilding it from NVS");
+            write_ring_header();
+        } else if (hdr.count != s_count || hdr.head != s_head || hdr.tail != s_tail) {
+            /* NVS is authoritative: it is committed last. A mismatch means the
+               previous shutdown interrupted a write. Keep NVS and rewrite the
+               header so the two agree again. */
+            ESP_LOGW(TAG, "Ring header (h=%lu t=%lu c=%lu) disagrees with NVS "
+                     "(h=%lu t=%lu c=%lu); trusting NVS",
+                     (unsigned long)hdr.head, (unsigned long)hdr.tail,
+                     (unsigned long)hdr.count,
+                     (unsigned long)s_head, (unsigned long)s_tail,
+                     (unsigned long)s_count);
+            write_ring_header();
+        }
+
         ESP_LOGI(TAG, "Recovered store: count=%lu, next_seq=%lu, dropped=%lu",
                  (unsigned long)s_count, (unsigned long)s_next_seq, (unsigned long)s_dropped);
     }
@@ -138,14 +166,31 @@ esp_err_t store_init(void)
     return ESP_OK;
 }
 
-uint32_t store_next_seq(void)
+esp_err_t store_next_seq(uint32_t *out_seq)
 {
+    if (!out_seq) {
+        return ESP_ERR_INVALID_ARG;
+    }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    uint32_t seq = s_next_seq++;
-    nvs_set_u32(s_nvs, "seq", s_next_seq);
-    nvs_commit(s_nvs);
+
+    const uint32_t seq = s_next_seq;
+    esp_err_t err = nvs_set_u32(s_nvs, "seq", s_next_seq + 1U);
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+    }
+    if (err != ESP_OK) {
+        /* Refuse to hand out a number that was not persisted: after a reboot the
+           same number would be issued again and the server would discard the
+           new record as a duplicate. */
+        ESP_LOGE(TAG, "Cannot persist the sequence counter (%s); record not created",
+                 esp_err_to_name(err));
+        xSemaphoreGive(s_mutex);
+        return err;
+    }
+    s_next_seq = seq + 1U;
+    *out_seq = seq;
     xSemaphoreGive(s_mutex);
-    return seq;
+    return ESP_OK;
 }
 
 esp_err_t store_append(const sensor_record_t *rec)
@@ -178,12 +223,27 @@ esp_err_t store_append(const sensor_record_t *rec)
         xSemaphoreGive(s_mutex);
         return ESP_FAIL;
     }
-    fflush(s_ring_fp);
+    if (fflush(s_ring_fp) != 0) {
+        /* The record reached the file but not the storage medium. It is not
+           counted, so it is ignored rather than half-written. */
+        ESP_LOGE(TAG, "fflush failed; record not committed to the queue");
+        xSemaphoreGive(s_mutex);
+        return ESP_FAIL;
+    }
 
     s_tail = (s_tail + 1U) % CONFIG_STORE_CAPACITY;
     s_count++;
-    write_ring_header();
-    persist_nvs_state();
+
+    if (write_ring_header() != ESP_OK) {
+        ESP_LOGE(TAG, "Ring header write failed; header may be stale");
+    }
+    const esp_err_t perr = persist_nvs_state();
+    if (perr != ESP_OK) {
+        ESP_LOGE(TAG, "NVS commit failed (%s); queue state is volatile",
+                 esp_err_to_name(perr));
+        xSemaphoreGive(s_mutex);
+        return perr;
+    }
 
     xSemaphoreGive(s_mutex);
     return ESP_OK;
@@ -279,9 +339,20 @@ esp_err_t store_pop_if_match(uint32_t expected_seq, bool quarantine)
 
     if (quarantine) {
         FILE *qfp = fopen(QUARANTINE_PATH, "ab");
+        bool kept = false;
         if (qfp) {
-            fwrite(&head_rec, sizeof(head_rec), 1, qfp);
-            fclose(qfp);
+            kept = (fwrite(&head_rec, sizeof(head_rec), 1, qfp) == 1);
+            if (fclose(qfp) != 0) {
+                kept = false;
+            }
+        }
+        if (!kept) {
+            /* Do not remove the only copy of a rejected record just because the
+               quarantine file could not be written. */
+            ESP_LOGE(TAG, "Quarantine write failed for seq=%lu; record retained",
+                     (unsigned long)expected_seq);
+            xSemaphoreGive(s_mutex);
+            return ESP_FAIL;
         }
         ESP_LOGW(TAG, "Quarantined rejected record seq=%lu", (unsigned long)expected_seq);
     }

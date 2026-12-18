@@ -1,5 +1,6 @@
 #include "uplink_mqtt.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 
 #ifdef CONFIG_MESH_IS_ROOT
@@ -16,9 +17,36 @@ static esp_mqtt_client_handle_t s_client = NULL;
 static uplink_ack_cb_t s_ack_cb = NULL;
 static bool s_connected = false;
 
-static void parse_ack_json(const char *payload, int len)
+/* Topic is drugnode/<site>/<node>/ack — the node segment identifies which
+   child the verdict belongs to. */
+static int parse_node_from_topic(const char *topic, int len)
+{
+    if (!topic || len <= 0) {
+        return -1;
+    }
+    char buf[128];
+    int n = (len < (int)sizeof(buf) - 1) ? len : (int)sizeof(buf) - 1;
+    memcpy(buf, topic, (size_t)n);
+    buf[n] = '\0';
+
+    const char *p = strchr(buf, '/');          /* after "drugnode" */
+    if (!p) return -1;
+    p = strchr(p + 1, '/');                    /* after "<site>"   */
+    if (!p) return -1;
+    p++;
+    if (*p < '0' || *p > '9') return -1;
+    return (int)strtol(p, NULL, 10);
+}
+
+static void parse_ack_json(const char *topic, int topic_len,
+                           const char *payload, int len)
 {
     if (!payload || len <= 0 || !s_ack_cb) {
+        return;
+    }
+    const int node = parse_node_from_topic(topic, topic_len);
+    if (node < 0) {
+        ESP_LOGW(TAG, "Ack on an unrecognised topic; ignored");
         return;
     }
     char buf[160];
@@ -35,8 +63,34 @@ static void parse_ack_json(const char *payload, int len)
         return;
     }
     uint32_t seq = (uint32_t)strtoul(colon + 1, NULL, 10);
-    bool stored = (strstr(buf, "\"stored\"") != NULL);
-    s_ack_cb(seq, stored);
+
+    /* The verdict must be the value of "result", not the word "stored"
+       appearing anywhere in the buffer. */
+    bool stored = false;
+    const char *res = strstr(buf, "\"result\"");
+    if (res) {
+        const char *rc = strchr(res, ':');
+        if (rc) {
+            rc++;
+            while (*rc == ' ' || *rc == '\t') rc++;
+            if (*rc == '"') {
+                rc++;
+                if (strncmp(rc, "stored", 6) == 0) {
+                    stored = true;
+                } else if (strncmp(rc, "rejected", 8) == 0) {
+                    stored = false;
+                } else {
+                    ESP_LOGW(TAG, "Unrecognised ack verdict; treating as rejected");
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+    } else {
+        return;
+    }
+    s_ack_cb(node, seq, stored);
 }
 
 static void mqtt_event_handler(void *arg, esp_event_base_t base,
@@ -57,7 +111,7 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base,
         ESP_LOGW(TAG, "MQTT TLS disconnected");
         break;
     case MQTT_EVENT_DATA:
-        parse_ack_json(ev->data, ev->data_len);
+        parse_ack_json(ev->topic, ev->topic_len, ev->data, ev->data_len);
         break;
     default:
         break;
@@ -66,6 +120,18 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base,
 
 esp_err_t uplink_mqtt_init(uplink_ack_cb_t on_ack)
 {
+    /* The topic is drugnode/<site>/<node>/<suffix>, and the server splits on
+       '/'. A site id containing '/', '+' or '#' would change the topic depth or
+       turn it into a wildcard. */
+    for (const char *p = CONFIG_DRUGNODE_SITE_ID; *p; p++) {
+        const bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                        (*p >= '0' && *p <= '9') || *p == '-' || *p == '_';
+        if (!ok) {
+            ESP_LOGE(TAG, "Site id '%s' contains '%c'; only letters, digits, '-' and '_' are allowed",
+                     CONFIG_DRUGNODE_SITE_ID, *p);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
     s_ack_cb = on_ack;
 
     static char lwt_topic[64];
@@ -75,9 +141,14 @@ esp_err_t uplink_mqtt_init(uplink_ack_cb_t on_ack)
     snprintf(lwt_msg, sizeof(lwt_msg),
              "{\"state\":\"offline\",\"node\":%d}", CONFIG_DRUGNODE_NODE_ADDR);
 
+    /* A private CA cannot be validated by the public root bundle, so an
+       explicitly configured CA takes precedence over it. */
+    const bool have_ca = (CONFIG_MQTT_CA_PEM[0] != '\0');
+
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = CONFIG_MQTT_BROKER_URI,
-        .broker.verification.crt_bundle_attach = esp_crt_bundle_attach,
+        .broker.verification.crt_bundle_attach = have_ca ? NULL : esp_crt_bundle_attach,
+        .broker.verification.certificate = have_ca ? CONFIG_MQTT_CA_PEM : NULL,
         .credentials.username = CONFIG_MQTT_USERNAME,
         .credentials.authentication.password = CONFIG_MQTT_PASSWORD,
         .session.last_will = {
@@ -108,14 +179,29 @@ esp_err_t uplink_mqtt_publish_record(const sensor_record_t *rec)
     snprintf(topic, sizeof(topic), "drugnode/%s/%u/telemetry",
              CONFIG_DRUGNODE_SITE_ID, (unsigned)rec->node);
 
-    snprintf(json, sizeof(json),
-             "{\"node\":%u,\"seq\":%lu,\"t\":%.2f,\"rh\":%.1f,\"dp\":%d,\"up\":%lu}",
+    /* "fl" carries the validity bitmask: bit0 temperature, bit1 humidity,
+       bit2 differential pressure. A field whose bit is clear was not measured
+       and must be treated as unknown, not as zero. */
+    const int n = snprintf(json, sizeof(json),
+             "{\"node\":%u,\"seq\":%lu,\"fl\":%u,\"t\":%.2f,\"rh\":%.1f,\"dp\":%d,"
+             "\"up\":%lu,\"now\":%lu,\"profile\":\"%s\"}",
              (unsigned)rec->node,
              (unsigned long)rec->seq,
+             (unsigned)rec->flags,
              (double)rec->t_c100 / 100.0,
              (double)rec->rh100 / 100.0,
              (int)rec->dp_pa,
-             (unsigned long)rec->uptime_ms);
+             (unsigned long)rec->uptime_ms,
+             /* "now" is the node's uptime at the moment of publication. The
+                server subtracts (now - up) from the arrival time to recover the
+                instant the measurement was actually taken. */
+             (unsigned long)(esp_timer_get_time() / 1000LL),
+             CONFIG_DRUGNODE_PROFILE);
+    if (n < 0 || n >= (int)sizeof(json)) {
+        ESP_LOGE(TAG, "Telemetry payload truncated (%d of %u); not published",
+                 n, (unsigned)sizeof(json));
+        return ESP_FAIL;
+    }
 
     int msg_id = esp_mqtt_client_publish(s_client, topic, json, 0, 1, 0);
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
@@ -134,7 +220,7 @@ esp_err_t uplink_mqtt_publish_status(uint32_t polls_ok, uint32_t polls_fail,
     snprintf(topic, sizeof(topic), "drugnode/%s/%d/status",
              CONFIG_DRUGNODE_SITE_ID, CONFIG_DRUGNODE_NODE_ADDR);
 
-    snprintf(json, sizeof(json),
+    const int n = snprintf(json, sizeof(json),
              "{\"state\":\"online\",\"node\":%d,\"polls_ok\":%lu,\"polls_fail\":%lu,"
              "\"queued\":%lu,\"dropped\":%lu,\"mesh_tx\":%lu,\"mesh_rx\":%lu}",
              CONFIG_DRUGNODE_NODE_ADDR,
@@ -144,6 +230,10 @@ esp_err_t uplink_mqtt_publish_status(uint32_t polls_ok, uint32_t polls_fail,
              (unsigned long)dropped,
              (unsigned long)mesh_tx,
              (unsigned long)mesh_rx);
+    if (n < 0 || n >= (int)sizeof(json)) {
+        ESP_LOGE(TAG, "Status payload truncated; not published");
+        return ESP_FAIL;
+    }
 
     int msg_id = esp_mqtt_client_publish(s_client, topic, json, 0, 1, 1);
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;

@@ -22,7 +22,9 @@ void      store_release_reservation(uint32_t seq);
  */
 esp_err_t store_pop_if_match(uint32_t expected_seq, bool quarantine);
 
-uint32_t  store_next_seq(void);
+/* Allocates the next sequence number and persists the counter before returning
+   it. Fails rather than issuing a number that could be reused after a reboot. */
+esp_err_t store_next_seq(uint32_t *out_seq);
 uint32_t  store_get_count(void);
 uint32_t  store_get_dropped(void);
 

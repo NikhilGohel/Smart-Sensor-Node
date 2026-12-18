@@ -1,0 +1,24 @@
+# ===========================================================================
+# ROOT BOARD  -  append this after common.sdkconfig
+# This board has NO controller wired to it. It owns the MQTT connection.
+# ===========================================================================
+
+CONFIG_MESH_IS_ROOT=y
+CONFIG_DRUGNODE_NODE_ADDR=1
+CONFIG_DRUGNODE_PROFILE="CCT"
+
+# --- Broker ---------------------------------------------------------------
+# EDIT: the IP of the PC running ingest.py, on the same network as the hotspot.
+CONFIG_MQTT_BROKER_URI="mqtt://YOUR_BROKER_IP:1883"
+CONFIG_MQTT_USERNAME="drugnode"
+CONFIG_MQTT_PASSWORD="ChangeMeMqttPass"
+
+# Leave the CA empty ONLY if the broker uses a certificate from a public CA.
+# For a private CA, paste it in menuconfig:  MQTT TLS Uplink -> CA certificate PEM
+CONFIG_MQTT_CA_PEM=""
+
+CONFIG_MQTT_HEARTBEAT_INTERVAL_MS=10000
+CONFIG_DRUGNODE_WDT_TIMEOUT_S=30
+
+# The root does not poll an instrument; these values are unused but must be valid.
+CONFIG_MODBUS_SCAN_MODE=n

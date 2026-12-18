@@ -10,6 +10,14 @@ menu "DrugNode Sensor Configuration"
             range 1 254
             default 1
 
+        config DRUGNODE_PROFILE
+            string "Storage profile for this node (CRT, CCT, FROZEN or ZONE_IVB)"
+            default "CRT"
+            help
+                Sent with every telemetry record so the server judges this node
+                against the correct limits. A refrigerator node and a room
+                temperature node must not share one global default.
+
         config MESH_IS_ROOT
             bool "This node is the ESP-WIFI-MESH root"
             default n
@@ -72,10 +80,31 @@ menu "DrugNode Sensor Configuration"
             range 1 10000
             default 1
 
+        config MODBUS_T_MIN_C100
+            int "Plausible temperature minimum (0.01 deg C; -6000 = -60 C)"
+            default -6000
+
+        config MODBUS_T_MAX_C100
+            int "Plausible temperature maximum (0.01 deg C; 12500 = 125 C)"
+            default 12500
+
+        config MODBUS_DP_MIN_PA
+            int "Plausible differential pressure minimum (Pa)"
+            default -1000
+
+        config MODBUS_DP_MAX_PA
+            int "Plausible differential pressure maximum (Pa)"
+            default 1000
+
         config MODBUS_POLL_INTERVAL_MS
             int "Modbus polling interval (ms)"
             range 1000 3600000
-            default 5000
+            default 60000
+            help
+                One record per poll, so this also sets the logging interval.
+                At the default of 60000 ms the 1700-slot ring covers about
+                28 hours of autonomy; at 5000 ms it covers only 2.4 hours.
+                Change STORE_CAPACITY in step if you change this.
 
         config MODBUS_REPLY_TIMEOUT_MS
             int "Modbus reply timeout (ms)"
@@ -134,6 +163,17 @@ menu "DrugNode Sensor Configuration"
         config MQTT_BROKER_URI
             string "MQTT TLS Broker URI"
             default "mqtts://192.168.1.100:8883"
+
+        config MQTT_CA_PEM
+            string "CA certificate PEM (optional)"
+            default ""
+            help
+                Leave empty to validate the broker against the public Mozilla
+                root bundle, which only works with a certificate from a public
+                CA. For a local deployment, generate a private CA with
+                server/mosquitto/setup.sh and paste its contents here as a
+                single line with literal \n escapes. Without this the node
+                cannot connect to a self-signed broker.
 
         config MQTT_USERNAME
             string "MQTT Username"

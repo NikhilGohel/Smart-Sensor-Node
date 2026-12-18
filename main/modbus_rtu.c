@@ -38,7 +38,7 @@ modbus_err_t modbus_parse_reply(const uint8_t *frame, size_t frame_len,
                                 uint16_t expected_count, uint16_t *out_regs,
                                 uint8_t *out_exception_code)
 {
-    if (!frame || frame_len < 5) {
+    if (!frame || frame_len < 5 || !out_regs) {
         return MODBUS_ERR_FRAME;
     }
 
@@ -157,16 +157,35 @@ static modbus_err_t modbus_transact(uint8_t slave, uint8_t func,
     if (written != sizeof(req)) {
         return MODBUS_ERR_IO;
     }
-    uart_wait_tx_done(BOARD_MODBUS_UART_NUM, pdMS_TO_TICKS(100));
+    if (uart_wait_tx_done(BOARD_MODBUS_UART_NUM, pdMS_TO_TICKS(100)) != ESP_OK) {
+        ESP_LOGW(TAG, "Request transmission did not complete; aborting this poll");
+        return MODBUS_ERR_IO;
+    }
 
     size_t expected_len = 3U + (size_t)count * 2U + 2U;
     if (expected_len > sizeof(rx)) {
         return MODBUS_ERR_FRAME;
     }
 
-    int rx_len = uart_read_bytes(BOARD_MODBUS_UART_NUM, rx, expected_len,
-                                 pdMS_TO_TICKS(CONFIG_MODBUS_REPLY_TIMEOUT_MS));
-    if (rx_len <= 0) {
+    /* A UART reply can arrive in fragments, and a single read is not obliged to
+       return the whole frame. Accumulate until the expected length is reached or
+       the timeout expires; the parser then rejects anything short or corrupt. */
+    size_t rx_len = 0;
+    const TickType_t deadline = xTaskGetTickCount() +
+                                pdMS_TO_TICKS(CONFIG_MODBUS_REPLY_TIMEOUT_MS);
+    while (rx_len < expected_len) {
+        const TickType_t now = xTaskGetTickCount();
+        if (now >= deadline) {
+            break;
+        }
+        const int got = uart_read_bytes(BOARD_MODBUS_UART_NUM, rx + rx_len,
+                                        expected_len - rx_len, deadline - now);
+        if (got <= 0) {
+            break;
+        }
+        rx_len += (size_t)got;
+    }
+    if (rx_len == 0) {
         return MODBUS_ERR_TIMEOUT;
     }
 
@@ -231,7 +250,24 @@ static void modbus_poll_task(void *arg)
             r.t_c100 = (int16_t)(((int32_t)raw_t * 100) / CONFIG_MODBUS_DIV_TEMP);
             r.rh100  = (uint16_t)(((uint32_t)raw_rh * 100U) / (uint32_t)CONFIG_MODBUS_DIV_RH);
             r.dp_pa  = (int16_t)(raw_dp / CONFIG_MODBUS_DIV_DP);
-            r.flags  = RECORD_FLAG_TEMP_VALID | RECORD_FLAG_RH_VALID | RECORD_FLAG_DP_VALID;
+            /* A register that parses is not automatically a measurement: mark a
+               field valid only if it falls inside the instrument's range. */
+            r.flags = 0;
+            if (r.t_c100 >= CONFIG_MODBUS_T_MIN_C100 && r.t_c100 <= CONFIG_MODBUS_T_MAX_C100) {
+                r.flags |= RECORD_FLAG_TEMP_VALID;
+            } else {
+                ESP_LOGW(TAG, "Temperature %d outside range; marked invalid", (int)r.t_c100);
+            }
+            if (r.rh100 <= 10000U) {
+                r.flags |= RECORD_FLAG_RH_VALID;
+            } else {
+                ESP_LOGW(TAG, "Humidity %u above 100 %%RH; marked invalid", (unsigned)r.rh100);
+            }
+            if (r.dp_pa >= CONFIG_MODBUS_DP_MIN_PA && r.dp_pa <= CONFIG_MODBUS_DP_MAX_PA) {
+                r.flags |= RECORD_FLAG_DP_VALID;
+            } else {
+                ESP_LOGW(TAG, "Pressure %d outside range; marked invalid", (int)r.dp_pa);
+            }
 
             if (s_sample_cb) {
                 s_sample_cb(&r, s_sample_ctx);

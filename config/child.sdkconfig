@@ -1,0 +1,29 @@
+# ===========================================================================
+# CHILD BOARD  -  append this after common.sdkconfig
+# This board IS wired to the panel controller over UART1.
+# ===========================================================================
+
+CONFIG_MESH_IS_ROOT=n
+CONFIG_DRUGNODE_NODE_ADDR=2
+CONFIG_DRUGNODE_PROFILE="CCT"
+
+# --- Instrument link ------------------------------------------------------
+CONFIG_MODBUS_SLAVE_ADDR=1
+CONFIG_MODBUS_BAUD_RATE=9600
+CONFIG_MODBUS_FUNC_CODE=3
+CONFIG_MODBUS_BASE_REG=0
+CONFIG_MODBUS_REG_COUNT=4
+CONFIG_MODBUS_OFFSET_TEMP=0
+CONFIG_MODBUS_OFFSET_RH=1
+CONFIG_MODBUS_OFFSET_DP=2
+CONFIG_MODBUS_DIV_TEMP=10
+CONFIG_MODBUS_DIV_RH=10
+CONFIG_MODBUS_DIV_DP=1
+CONFIG_MODBUS_POLL_INTERVAL_MS=60000
+CONFIG_MODBUS_REPLY_TIMEOUT_MS=500
+
+# Leave scan mode ON for the first run so you can find the register map.
+# Set it to n once the offsets above are correct.
+CONFIG_MODBUS_SCAN_MODE=y
+
+# MQTT settings are ignored on a child; it has no IP address.

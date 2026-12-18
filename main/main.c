@@ -6,6 +6,7 @@
 #include "uplink_mqtt.h"
 
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
@@ -27,6 +28,7 @@ static const char *TAG = "main";
    unused-function warning. */
 typedef struct {
     bool     used;
+    int      node;      /* sequence numbers are per-node, so the key is (node, seq) */
     uint32_t seq;
     uint8_t  src_mac[6];
 } pending_entry_t;
@@ -34,27 +36,30 @@ typedef struct {
 static pending_entry_t s_pending[PENDING_TABLE_SIZE];
 static SemaphoreHandle_t s_pending_mutex = NULL;
 
-static void pending_put(uint32_t seq, const uint8_t src_mac[6])
+static bool pending_put(int node, uint32_t seq, const uint8_t src_mac[6])
 {
     xSemaphoreTake(s_pending_mutex, portMAX_DELAY);
     for (int i = 0; i < PENDING_TABLE_SIZE; i++) {
-        if (!s_pending[i].used || s_pending[i].seq == seq) {
+        if (!s_pending[i].used ||
+            (s_pending[i].node == node && s_pending[i].seq == seq)) {
             s_pending[i].used = true;
+            s_pending[i].node = node;
             s_pending[i].seq = seq;
             memcpy(s_pending[i].src_mac, src_mac, 6);
             xSemaphoreGive(s_pending_mutex);
-            return;
+            return true;
         }
     }
     xSemaphoreGive(s_pending_mutex);
     ESP_LOGW(TAG, "Pending table full; seq=%lu will not be acked", (unsigned long)seq);
+    return false;
 }
 
-static bool pending_take(uint32_t seq, uint8_t out_mac[6])
+static bool pending_take(int node, uint32_t seq, uint8_t out_mac[6])
 {
     xSemaphoreTake(s_pending_mutex, portMAX_DELAY);
     for (int i = 0; i < PENDING_TABLE_SIZE; i++) {
-        if (s_pending[i].used && s_pending[i].seq == seq) {
+        if (s_pending[i].used && s_pending[i].node == node && s_pending[i].seq == seq) {
             memcpy(out_mac, s_pending[i].src_mac, 6);
             s_pending[i].used = false;
             xSemaphoreGive(s_pending_mutex);
@@ -69,8 +74,14 @@ static bool pending_take(uint32_t seq, uint8_t out_mac[6])
 static void on_modbus_sample(const modbus_reading_t *reading, void *ctx)
 {
     (void)ctx;
+    uint32_t seq = 0;
+    if (store_next_seq(&seq) != ESP_OK) {
+        ESP_LOGW(TAG, "Sample discarded: no durable sequence number available");
+        return;
+    }
+
     sensor_record_t rec = {
-        .seq = store_next_seq(),
+        .seq = seq,
         .node = (uint8_t)CONFIG_DRUGNODE_NODE_ADDR,
         .flags = reading->flags,
         .t_c100 = reading->t_c100,
@@ -88,7 +99,14 @@ static void on_modbus_sample(const modbus_reading_t *reading, void *ctx)
 static void on_mesh_record_rx(const sensor_record_t *rec, const uint8_t src_mac[6])
 {
 #ifdef CONFIG_MESH_IS_ROOT
-    pending_put(rec->seq, src_mac);
+    /* Publish only if the acknowledgement route was registered. Publishing a
+       record the root cannot route an ack for would leave the child retrying
+       it forever. */
+    if (!pending_put((int)rec->node, rec->seq, src_mac)) {
+        ESP_LOGW(TAG, "Not publishing seq=%lu: no pending slot to route its ack",
+                 (unsigned long)rec->seq);
+        return;
+    }
     if (uplink_mqtt_publish_record(rec) != ESP_OK) {
         ESP_LOGW(TAG, "Root MQTT publish failed for child seq=%lu", (unsigned long)rec->seq);
     }
@@ -107,19 +125,24 @@ static void on_mesh_ack_rx(uint32_t seq)
 #ifdef CONFIG_MESH_IS_ROOT
 /* Root only: the server confirmed a record. Route the acknowledgement back to
    the child that still holds it, or pop it locally if the root stored it. */
-static void on_server_ack(uint32_t seq, bool stored)
+static void on_server_ack(int node, uint32_t seq, bool stored)
 {
     if (!stored) {
-        ESP_LOGW(TAG, "Server rejected seq=%lu; retaining on node", (unsigned long)seq);
+        ESP_LOGW(TAG, "Server rejected node=%d seq=%lu; retaining on node",
+                 node, (unsigned long)seq);
         return;
     }
 
     uint8_t child_mac[6];
-    if (pending_take(seq, child_mac)) {
+    if (pending_take(node, seq, child_mac)) {
         mesh_transport_send_ack_down(child_mac, seq);
-    } else {
-        /* May belong to the root node's own local store */
+    } else if (node == CONFIG_DRUGNODE_NODE_ADDR) {
+        /* The root's own records are published locally, so they never enter
+           the pending table; pop them here instead of dropping the ack. */
         store_pop_if_match(seq, false);
+    } else {
+        ESP_LOGW(TAG, "Ack for node=%d seq=%lu with no pending entry; ignored",
+                 node, (unsigned long)seq);
     }
 }
 #endif /* CONFIG_MESH_IS_ROOT */
@@ -189,7 +212,10 @@ void app_main(void)
     esp_task_wdt_add(NULL);
 
     ESP_ERROR_CHECK(modbus_rtu_start_task(on_modbus_sample, NULL));
-    xTaskCreate(tx_flush_task, "tx_flush", 4096, NULL, 4, NULL);
+    if (xTaskCreate(tx_flush_task, "tx_flush", 4096, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Could not create the transmit task; queued records will not be sent");
+        return;
+    }
 
     while (1) {
         esp_task_wdt_reset();
@@ -199,7 +225,17 @@ void app_main(void)
         uint32_t queued = store_get_count();
         uint32_t dropped = store_get_dropped();
 
-        ESP_LOGI(TAG, "Heartbeat: ok=%lu fail=%lu queued=%lu dropped=%lu mtx=%lu mrx=%lu",
+        /* Report the address every heartbeat. A root with 0.0.0.0 has no lease,
+           and no MQTT connection is possible until DHCP completes. */
+        esp_netif_ip_info_t ip_info;
+        memset(&ip_info, 0, sizeof(ip_info));
+        esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (sta_netif) {
+            esp_netif_get_ip_info(sta_netif, &ip_info);
+        }
+
+        ESP_LOGI(TAG, "Heartbeat: ip=" IPSTR " ok=%lu fail=%lu queued=%lu dropped=%lu mtx=%lu mrx=%lu",
+                 IP2STR(&ip_info.ip),
                  (unsigned long)ok, (unsigned long)fail,
                  (unsigned long)queued, (unsigned long)dropped,
                  (unsigned long)mtx, (unsigned long)mrx);
